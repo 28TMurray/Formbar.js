@@ -329,7 +329,7 @@ async function createExchange(exchange) {
         );
         status = 201;
 
-        await createNotification(to.userId, "exchange_completed", { exchangeId, fromUserId: from.userId });
+        await createNotification(to.userId, "exchange_received", { exchangeId, fromUserId: from.userId });
     } else {
         try {
             await dbRun("BEGIN IMMEDIATE TRANSACTION");
@@ -361,7 +361,7 @@ async function createExchange(exchange) {
                         now,
                     ]
                 );
-                await createNotification(to.userId, "exchange_received", { exchangeId, fromUserId: from.userId });
+                await createNotification(to.userId, "exchange_completed", { exchangeId, fromUserId: from.userId });
             }
             await dbRun("COMMIT");
 
