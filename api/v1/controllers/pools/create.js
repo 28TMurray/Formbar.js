@@ -8,6 +8,29 @@ const { createExchange } = require("@services/exchange-service");
 const ValidationError = require("@errors/validation-error");
 const AppError = require("@errors/app-error");
 
+const maxPoolNameLength = 100;
+const maxPoolDescriptionLength = 500;
+
+function parseRedirectUris(redirectUris) {
+    if (redirectUris === undefined || redirectUris === null || redirectUris === "") {
+        return [];
+    }
+
+    if (Array.isArray(redirectUris)) {
+        return redirectUris;
+    }
+
+    if (typeof redirectUris !== "string") {
+        throw new ValidationError("'redirectUris' must be an array.");
+    }
+
+    try {
+        return JSON.parse(redirectUris);
+    } catch {
+        throw new ValidationError("'redirectUris' must be a valid JSON array.");
+    }
+}
+
 /**
  * Register create controller routes.
  * @param {import("express").Router} router - router.
@@ -35,6 +58,7 @@ module.exports = (router) => {
      *             required:
      *               - name
      *               - description
+     *               - pin
      *             properties:
      *               name:
      *                 type: string
@@ -47,6 +71,12 @@ module.exports = (router) => {
      *                 description: Description of the pool (0-255 characters)
      *                 maxLength: 255
      *                 example: "Pool for rewarding student participation"
+     *               redirectUris:
+     *                 type: array
+     *                 description: Registered OAuth redirect URIs for this application
+     *                 items:
+     *                   type: string
+     *                   format: uri
      *               pin:
      *                 type: string
      *                 example: "1234"
@@ -95,16 +125,20 @@ module.exports = (router) => {
      *               $ref: '#/components/schemas/ServerError'
      */
     router.post("/pools/create", isAuthenticated, hasScope(SCOPES.GLOBAL.POOLS.MANAGE), async (req, res) => {
-        const { name, description, pin } = req.body;
-
+        const { name, description, redirectUris, pin } = req.body;
+        
         requireBodyParam(name, "name");
         requireBodyParam(description, "description");
 
-        if (typeof name !== "string" || name.length <= 0 || name.length > 50) {
+        const parsedRedirectUris = parseRedirectUris(redirectUris);
+
+        req.infoEvent("pool.create.attempt", "User is attempting to create a new pool", { name });
+
+        if (typeof name !== "string" || name.length <= 0 || name.length > maxPoolNameLength) {
             throw new ValidationError("Invalid pool name.", { event: "pool.create.failed", reason: "invalid_name" });
         }
 
-        if (typeof description !== "string" || description.length > 255) {
+        if (typeof description !== "string" || description.length > maxPoolDescriptionLength) {
             throw new ValidationError("Invalid pool description.", { event: "pool.create.failed", reason: "invalid_description" });
         }
 

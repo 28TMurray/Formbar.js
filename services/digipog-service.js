@@ -162,23 +162,86 @@ async function getComputedGlobalUser(userId) {
 // Pool helpers
 
 /**
+ * @param {Array<string>} redirectUris - Valid redirect URIs
+ * @returns {Array<string>}
+ */
+function normalizeRedirectUris(redirectUris = []) {
+    if (!Array.isArray(redirectUris)) {
+        throw new ValidationError("redirectUris must be an array.");
+    }
+
+    const normalized = [];
+    for (const redirectUri of redirectUris) {
+        if (typeof redirectUri !== "string" || !redirectUri.trim()) {
+            throw new ValidationError("Each redirect URI must be a non-empty string.");
+        }
+
+        let parsed;
+        try {
+            parsed = new URL(redirectUri);
+        } catch {
+            throw new ValidationError("Each redirect URI must be an absolute URL.");
+        }
+
+        if (!["http:", "https:"].includes(parsed.protocol)) {
+            throw new ValidationError("Redirect URIs must use http or https.");
+        }
+
+        parsed.hash = "";
+        normalized.push(parsed.toString());
+    }
+
+    return [...new Set(normalized)];
+}
+
+/**
  * Create a digipog pool.
  * @param {Object} poolData - Pool data.
  * @param {string} poolData.name - Pool name.
  * @param {string} [poolData.description] - Pool description.
  * @param {number} poolData.defaultShareholderId - Owner user ID.
- * @returns {Promise<number>}
+ * @param {Array<string>} poolData.redirectUris - Valid redirect URIs
+ * @returns {Promise<Object>}
  */
-async function createPool({ name, description = "", defaultShareholderId }) {
-    const shareItemId = await registerItem({
-        name: `${name} Share`,
-        description: `Share of ${name}`,
-        stackSize: SHARES_PER_POOL,
-        iconUrl: null,
-    });
-    const poolId = await dbRun("INSERT INTO digipog_pools (name, description, amount, share_item) VALUES (?, ?, ?, ?)", [name, description, 0, shareItemId]);
-    await addItemToInventory(defaultShareholderId, shareItemId, SHARES_PER_POOL);
-    return poolId;
+async function createPool({ name, description = "", defaultShareholderId, redirectUris = [] }) {
+    
+    await dbRun("BEGIN TRANSACTION");
+    
+    try {
+        const shareItemId = await registerItem({
+            name: `${name} Share`,
+            description: `Share of ${name}`,
+            stackSize: SHARES_PER_POOL,
+            iconUrl: null,
+        });
+        const poolId = await dbRun("INSERT INTO digipog_pools (name, description, amount, share_item) VALUES (?, ?, ?, ?)", [name, description, 0, shareItemId]);
+        await addItemToInventory(defaultShareholderId, shareItemId, SHARES_PER_POOL);
+        
+        const normalizedRedirectUris = normalizeRedirectUris(redirectUris);
+        for (const redirectUri of normalizedRedirectUris) {
+            await dbRun("INSERT INTO app_redirect_uris (app_id, redirect_uri) VALUES (?, ?)", [appId, redirectUri]);
+        }
+
+        // Generate and store API key for the app (128 hex chars = 64 bytes)
+        const apiKey = crypto.randomBytes(64).toString("hex");
+        const apiSecret = crypto.randomBytes(256).toString("hex");
+        const apiKeyHash = sha256(apiKey);
+        const apiSecretHash = await hashBcrypt(apiSecret);
+
+        await dbRun("INSERT INTO api_keys (api_key_hash, entity_id, entity_type) VALUES (?, ?, ?)", [apiKeyHash, poolId, "pool"]);
+        await dbRun("UPDATE digipog_pool_secrets SET client_secret_hash = ? WHERE id = ?", [apiSecretHash, poolId]);
+
+        await dbRun("COMMIT");
+
+        return {
+            poolId,
+            apiKey,
+            apiSecret,
+        };
+    } catch (error) {
+        await dbRun("ROLLBACK");
+        throw error;
+    }
 }
 
 /**
