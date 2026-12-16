@@ -30,6 +30,7 @@ const {
     getExchangesForUser,
     cancelExchange,
     rejectExchange,
+    refundExchange,
 } = require("@services/exchange-service");
 
 const PIN = "1234";
@@ -522,5 +523,99 @@ describe("rejectExchange()", () => {
         const row = await mockDatabase.dbGet("SELECT status FROM exchanges WHERE id = ?", [exchangeId]);
         expect(row.status).toBe("rejected");
         expect(await notificationsFor(2, "exchange_rejected")).toHaveLength(1);
+    });
+});
+
+describe("refundExchange()", () => {
+    beforeEach(async () => {
+        await seedUser(1, 100);
+        await seedUser(2, 100);
+        await seedItem(1);
+    });
+
+    it("refunds a transaction in full while reversing tax and marks the original refunded", async () => {
+        await mockDatabase.dbRun("INSERT INTO digipog_pools (id, name, description, amount, share_item) VALUES (0, 'Dev', 'desc', 7, 1)");
+        await seedInventory(2, 1, 2);
+        const originalId = await seedExchange({ status: "completed", offer: { 0: 25, 1: 2 } });
+
+        const result = await refundExchange(originalId, 2, PIN);
+        const original = await mockDatabase.dbGet("SELECT status FROM exchanges WHERE id = ?", [originalId]);
+        const refund = await mockDatabase.dbGet("SELECT * FROM exchanges WHERE id = ?", [result.exchangeId]);
+        const devPool = await mockDatabase.dbGet("SELECT amount FROM digipog_pools WHERE id = 0");
+
+        expect(result.success).toBe(true);
+        expect(original.status).toBe("refunded");
+        expect(refund.status).toBe("completed");
+        expect(refund.forward_exchange_id).toBe(originalId);
+        expect(JSON.parse(refund.offer)).toEqual({ 0: 25, 1: 2 });
+        expect(JSON.parse(refund.request)).toEqual({});
+        expect(await userBalance(1)).toBe(100);
+        expect(await userBalance(2)).toBe(97);
+        expect(await inventoryTotal(1, 1)).toBe(2);
+        expect(await inventoryTotal(2, 1)).toBe(0);
+        expect(devPool.amount).toBe(7);
+    });
+
+    it("creates a linked inverse trade, then accepts it gross and tax-free", async () => {
+        await mockDatabase.dbRun("UPDATE users SET digipogs = 84 WHERE id = 1");
+        await mockDatabase.dbRun("UPDATE users SET digipogs = 112 WHERE id = 2");
+        await mockDatabase.dbRun("INSERT INTO digipog_pools (id, name, description, amount, share_item) VALUES (0, 'Dev', 'desc', 7, 1)");
+        const originalId = await seedExchange({ status: "completed", offer: { 0: 25 }, request: { 0: 10 } });
+
+        const result = await refundExchange(originalId, 2, PIN);
+        const refund = await mockDatabase.dbGet("SELECT * FROM exchanges WHERE id = ?", [result.exchangeId]);
+        const originalBeforeAccept = await mockDatabase.dbGet("SELECT status FROM exchanges WHERE id = ?", [originalId]);
+
+        expect(refund.status).toBe("pending");
+        expect(refund.forward_exchange_id).toBe(originalId);
+        expect(JSON.parse(refund.offer)).toEqual({ 0: 25 });
+        expect(JSON.parse(refund.request)).toEqual({ 0: 10 });
+        expect(originalBeforeAccept.status).toBe("completed");
+
+        await acceptExchange(result.exchangeId, PIN);
+
+        const originalAfterAccept = await mockDatabase.dbGet("SELECT status FROM exchanges WHERE id = ?", [originalId]);
+        const completedRefund = await mockDatabase.dbGet("SELECT status FROM exchanges WHERE id = ?", [result.exchangeId]);
+        const devPool = await mockDatabase.dbGet("SELECT amount FROM digipog_pools WHERE id = 0");
+        expect(completedRefund.status).toBe("completed");
+        expect(originalAfterAccept.status).toBe("refunded");
+        expect(await userBalance(1)).toBe(99);
+        expect(await userBalance(2)).toBe(97);
+        expect(devPool.amount).toBe(7);
+    });
+
+    it("requires the original recipient and PIN, and blocks an existing pending refund", async () => {
+        const originalId = await seedExchange({ status: "completed", offer: { 0: 5 }, request: { 0: 2 } });
+
+        await expect(refundExchange(originalId, 1, PIN)).rejects.toThrow();
+        await expect(refundExchange(originalId, 2, "wrong")).rejects.toThrow();
+        const firstRefund = await refundExchange(originalId, 2, PIN);
+        await expect(refundExchange(originalId, 2, PIN)).rejects.toThrow(/already pending or has been completed/);
+        expect(firstRefund.success).toBe(true);
+    });
+
+    it("allows retry after an unsuccessful refund trade", async () => {
+        const originalId = await seedExchange({ status: "completed", offer: { 0: 5 }, request: { 0: 2 } });
+        const firstRefund = await refundExchange(originalId, 2, PIN);
+
+        await rejectExchange(firstRefund.exchangeId, PIN);
+
+        const retry = await refundExchange(originalId, 2, PIN);
+        expect(retry.exchangeId).not.toBe(firstRefund.exchangeId);
+        expect((await mockDatabase.dbGet("SELECT status FROM exchanges WHERE id = ?", [originalId])).status).toBe("completed");
+    });
+
+    it("refuses a refund if the recipient no longer has the resources to return", async () => {
+        const originalId = await seedExchange({ status: "completed", offer: { 0: 101 } });
+
+        await expect(refundExchange(originalId, 2, PIN)).rejects.toThrow(/insufficient funds/);
+        expect((await mockDatabase.dbGet("SELECT status FROM exchanges WHERE id = ?", [originalId])).status).toBe("completed");
+    });
+
+    it("refuses a trade refund if the original sender cannot return their requested resources", async () => {
+        const originalId = await seedExchange({ status: "completed", offer: { 0: 1 }, request: { 0: 101 } });
+
+        await expect(refundExchange(originalId, 2, PIN)).rejects.toThrow(/insufficient funds/);
+        expect((await mockDatabase.dbGet("SELECT status FROM exchanges WHERE id = ?", [originalId])).status).toBe("completed");
     });
 });

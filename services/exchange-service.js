@@ -425,9 +425,18 @@ async function acceptExchange(exchangeId, pin) {
             await checkResources(exchange.from_type, offerId, offerDigipogs, offerItems, "Creator");
             await checkResources(exchange.to_type, requestId, requestDigipogs, requestItems, "Recipient");
 
-            // Transfer digipogs
-            if (offerDigipogs > 0) await exchangeDigipogs(offerDigipogs, exchange.from_type, offerId, exchange.to_type, requestId);
-            if (requestDigipogs > 0) await exchangeDigipogs(requestDigipogs, exchange.to_type, requestId, exchange.from_type, offerId);
+            let originalExchange;
+            if (exchange.forward_exchange_id != null) {
+                originalExchange = await dbGet("SELECT status FROM exchanges WHERE id = ?", [exchange.forward_exchange_id]);
+                if (exchange.status !== "pending" || originalExchange?.status !== "completed") {
+                    throw new ValidationError("This refund is no longer available.", { reason: "invalid_refund_status" });
+                }
+            }
+
+            // Refund digipogs are transferred gross without applying or reversing tax.
+            const reverseTax = exchange.forward_exchange_id != null;
+            if (offerDigipogs > 0) await exchangeDigipogs(offerDigipogs, exchange.from_type, offerId, exchange.to_type, requestId, reverseTax);
+            if (requestDigipogs > 0) await exchangeDigipogs(requestDigipogs, exchange.to_type, requestId, exchange.from_type, offerId, reverseTax);
 
             // Transfer items
             for (const [itemId, quantity] of Object.entries(offerItems)) {
@@ -441,6 +450,9 @@ async function acceptExchange(exchangeId, pin) {
             }
 
             await dbRun("UPDATE exchanges SET status = 'completed', updated_at = ? WHERE id = ?", [now, exchangeId]);
+            if (originalExchange) {
+                await dbRun("UPDATE exchanges SET status = 'refunded', updated_at = ? WHERE id = ?", [now, exchange.forward_exchange_id]);
+            }
         }
         await dbRun("COMMIT");
 
@@ -684,6 +696,111 @@ async function rejectExchange(exchangeId, pin) {
 
     await createNotification(to_user_id, "exchange_rejected", { exchangeId: exchange.id });
 }
+
+/**
+ * Refund a completed exchange in full. The recipient of the original exchange initiates the refund.
+ * @param {number} exchangeId
+ * @param {number} userId Authenticated user initiating the refund.
+ * @param {string} pin User or pool PIN authorizing the refund.
+ * @returns {Promise<{success: boolean, exchangeId: number}>}
+ */
+async function refundExchange(exchangeId, userId, pin) {
+    const exchange = await dbGet("SELECT * FROM exchanges WHERE id = ?", [exchangeId]);
+    if (!exchange) {
+        throw new NotFoundError(`ID ${exchangeId} is not associated with a valid exchange.`);
+    }
+    if (exchange.status !== "completed") {
+        throw new ForbiddenError("Exchange is not completed and cannot be refunded.", { reason: "exchange_not_refundable" });
+    }
+    if (exchange.forward_exchange_id != null) {
+        throw new ForbiddenError("Exchange is already associated with another forward operation.");
+    }
+
+    if (exchange.to_type === "user") {
+        await verifyPin(exchange.to_user_id, pin);
+    } else {
+        await verifyPoolPin(exchange.to_id, pin);
+    }
+
+    const offer = JSON.parse(exchange.offer);
+    const request = JSON.parse(exchange.request);
+    const refundFromId = exchange.to_id ?? exchange.to_user_id;
+    const refundToId = exchange.from_id ?? exchange.from_user_id;
+    const refundFromDigipogs = offer["0"] ?? 0;
+    const refundToDigipogs = request["0"] ?? 0;
+    const refundFromItems = getPayloadItems(offer);
+    const refundToItems = getPayloadItems(request);
+    const now = new Date().toISOString();
+    let refundId;
+
+    await dbRun("BEGIN IMMEDIATE TRANSACTION");
+    try {
+        const existingRefund = await dbGet(
+            "SELECT id FROM exchanges WHERE forward_exchange_id = ? LIMIT 1",
+            [exchangeId]
+        );
+        if (existingRefund) {
+            throw new ForbiddenError("A refund is already pending or has been completed.", { reason: "refund_already_exists" });
+        }
+
+        await checkResources(exchange.to_type, refundFromId, refundFromDigipogs, refundFromItems, "Original recipient");
+
+        let immediateRefund = Object.keys(request).length !== 0;
+
+        // Only transact items immediately if 
+        if (immediateRefund) {
+            if (refundFromDigipogs > 0) {
+                await exchangeDigipogs(refundFromDigipogs, exchange.to_type, refundFromId, exchange.from_type, refundToId, true);
+            }
+            for (const [itemId, quantity] of Object.entries(refundFromItems)) {
+                await strictRemoveFromInventory(exchange.to_user_id, itemId, quantity);
+                await addItemToInventory(exchange.from_user_id, itemId, quantity);
+            }
+        } else {
+            await checkResources(exchange.from_type, refundToId, refundToDigipogs, refundToItems, "Original sender");
+        }
+
+        refundId = await dbRun(
+            `INSERT INTO exchanges (from_user_id, from_id, from_type, offer, to_user_id, to_id, to_type,
+                                    request, reason, status, forward_exchange_id, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Refund', ?, ?, ?)`,
+            [
+                exchange.to_user_id,
+                exchange.to_id,
+                exchange.to_type,
+                JSON.stringify(offer),
+                exchange.from_user_id,
+                exchange.from_id,
+                exchange.from_type,
+                JSON.stringify(request),
+                immediateRefund ? "completed" : "pending",
+                exchangeId,
+                now,
+                now,
+            ]
+        );
+
+        if (immediateRefund) {
+            await dbRun("UPDATE exchanges SET status = 'refunded', updated_at = ? WHERE id = ? AND status = 'completed'", [now, exchangeId]);
+        }
+        await dbRun("COMMIT");
+    } catch (err) {
+        await dbRun("ROLLBACK");
+        throw err;
+    }
+
+    if (immediateRefund) {
+        await Promise.allSettled([
+            createNotification(exchange.from_user_id, "exchange_completed", { exchangeId: refundId, forwardExchangeId: exchangeId }),
+            createNotification(exchange.to_user_id, "exchange_completed", { exchangeId: refundId, forwardExchangeId: exchangeId }),
+        ]);
+    } else {
+        await createNotification(exchange.from_user_id, "exchange_received", { exchangeId: refundId, fromUserId: exchange.to_user_id });
+    }
+
+    return { success: true, exchangeId: refundId };
+}
+
 
 module.exports = {
     createExchange,

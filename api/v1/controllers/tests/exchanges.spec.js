@@ -1,4 +1,5 @@
 const request = require("supertest");
+const bcrypt = require("bcrypt");
 const { createTestDb } = require("@test-helpers/db");
 const { createTestApp, seedAuthenticatedUser, clearClassStateStore } = require("./helpers/test-app");
 
@@ -40,12 +41,13 @@ jest.mock("@modules/config", () => {
 
 const listController = require("@controllers/user/exchanges");
 const getController = require("@controllers/exchange/get");
+const refundController = require("@controllers/exchange/refund");
 
 let app;
 
 beforeAll(async () => {
     mockDatabase = await createTestDb();
-    app = createTestApp(listController, getController);
+    app = createTestApp(listController, getController, refundController);
 });
 
 afterEach(async () => {
@@ -143,6 +145,17 @@ async function seedPool(poolId, shareItemId, holders) {
  */
 function getAs(path, tokens) {
     return request(app).get(path).set("Authorization", `Bearer ${tokens.accessToken}`);
+}
+
+/**
+ * Send an authenticated POST request to the test app.
+ * @param {string} path
+ * @param {{accessToken: string}} tokens
+ * @param {Object} body
+ * @returns {import("supertest").Test}
+ */
+function postAs(path, tokens, body) {
+    return request(app).post(path).set("Authorization", `Bearer ${tokens.accessToken}`).send(body);
 }
 
 /**
@@ -410,5 +423,27 @@ describe("GET /api/v1/exchanges/:id", () => {
         const res = await getAs(`/api/v1/exchanges/${exchangeId}`, tokens);
 
         expect(res.status).toBe(404);
+    });
+});
+
+describe("POST /api/v1/exchanges/:id/refund", () => {
+    it("only lets the original recipient initiate a full refund with their PIN", async () => {
+        const { tokens: senderTokens, user: sender } = await seedStudent(1);
+        const { tokens: recipientTokens, user: recipient } = await seedStudent(2);
+        const pinHash = await bcrypt.hash("1234", 4);
+        await mockDatabase.dbRun("UPDATE users SET pin = ? WHERE id = ?", [pinHash, recipient.id]);
+        await mockDatabase.dbRun("INSERT INTO item_registry (id, name, description, stack_size) VALUES (1, 'Test item', 'desc', 100)");
+        await mockDatabase.dbRun("INSERT INTO inventory (user_id, item_id, quantity) VALUES (?, 1, 3)", [recipient.id]);
+        const exchangeId = await seedExchange({ fromUser: sender.id, toUser: recipient.id, offer: { 1: 3 }, status: "completed" });
+
+        const unauthorized = await postAs(`/api/v1/exchanges/${exchangeId}/refund`, senderTokens, { pin: "1234" });
+        const refunded = await postAs(`/api/v1/exchanges/${exchangeId}/refund`, recipientTokens, { pin: "1234" });
+
+        expect(unauthorized.status).toBe(403);
+        expect(refunded.status).toBe(200);
+        expect(refunded.body).toMatchObject({ success: true, data: { refunded: true } });
+        expect(refunded.body.data.exchangeId).toBeDefined();
+        expect((await mockDatabase.dbGet("SELECT status FROM exchanges WHERE id = ?", [exchangeId])).status).toBe("refunded");
+        expect((await mockDatabase.dbGet("SELECT quantity FROM inventory WHERE user_id = ? AND item_id = 1", [sender.id])).quantity).toBe(3);
     });
 });
